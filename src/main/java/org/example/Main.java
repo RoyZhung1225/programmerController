@@ -3,43 +3,31 @@ package org.example;
 import com.chenyo.tool.SerialPortToolkit;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.List;
+import java.util.Queue;
 
 public class Main {
 
+    public static Properties properties = new Properties();
+    public static PortManager portManager = new PortManager();
 
+    public static void main(String[] args) throws InterruptedException {
+        Programmer programmer = new Programmer();
+        programmer.open();
+        Sender sender = new Sender();
+        Reader reader = new Reader();
 
-    public static void main(String[] args) {
-        SerialPortToolkit toolkit = new SerialPortToolkit();
-        toolkit.setSerialPort("COM19");
-        toolkit.setBaudRate(9600);
-        toolkit.onConnect();
-        try {
+        while (true){
 
-            ScriptParser parser = new ScriptParser();
-            List<ScriptLine> steps = parser.parse(Path.of("burn.script"));
-            ScriptContext ctx = new ScriptContext(toolkit);
-            ScriptRunner runner = new ScriptRunner();
-
-            try {
-                runner.run(steps, ctx);
-                System.out.println("Script finished successfully");
-            } catch (ScriptExecutionException e) {
-                System.err.println(
-                        "❌ Script failed at line " + e.getLineNo() +
-                                "\nCommand: " + e.getRawLine() +
-                                "\nReason : " + e.getMessage()
-                );
-            }finally {
-                // ⚠️ 唯一允許呼叫 close() 的地方
-                toolkit.close();
+            reader.polling();
+            if(properties.getPort() != null){
+                sender.pollWrite(portManager.getConfigMap().get(properties.getPort()));
             }
 
-
-        }catch (IOException e){
-            System.err.println("IOE");
+            Thread.sleep(1);
         }
-
     }
 }

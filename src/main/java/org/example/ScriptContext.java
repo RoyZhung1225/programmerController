@@ -1,68 +1,239 @@
 package org.example;
 
 import com.chenyo.tool.SerialPortToolkit;
-import lombok.Getter;
 import lombok.Setter;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 
 /**
  * ScriptContext
  *
- * ScriptContext = 一次腳本執行的共享上下文
- * - 持有 SerialPortToolkit
- * - 所有 Step 共用
- * - 不在此關閉 executor
+ * 一次腳本執行的共享上下文：
+ * - 接收 Reader 傳回的裝置回應
+ * - 提供 Step 等待回應的能力
+ *
+ * ⚠️ 不負責：
+ * - 腳本流程控制
+ * - retry
+ * - SerialPortToolkit 的生命週期
  */
 public class ScriptContext {
 
     private final SerialPortToolkit toolkit;
 
     @Setter
-    @Getter
     private boolean waitAck = true;
+    // ===== ACK 狀態 =====
+    // null  = 尚未收到
+    // true  = ACK
+    // false = NACK
+    private volatile Boolean lastAck;
+
+    /**
+     * Reader 呼叫：收到 ACK / NACK
+     */
+    public void onAck(boolean ack) {
+        this.lastAck = ack;
+    }
+
+    private volatile Integer lastChecksum;
+
+    public void onChecksum(int checksum) {
+        this.lastChecksum = checksum;
+    }
+
+
+
+    // ===== 小工具 =====
+    /**
+     * 最近一次裝置回應（由 Reader 注入）
+     * - volatile：確保 polling thread 與 script thread 可見
+     */
+    private volatile String lastResponse;
 
     public ScriptContext(SerialPortToolkit toolkit) {
         this.toolkit = toolkit;
     }
 
     /**
-     * 傳送一行指令（腳本模式）
+     * 傳送一行指令
      *
-     * 核心修正重點：
-     * 1. ❌ 不再吞掉 Exception
-     * 2. ❌ 不再「靜默 return」
-     * 3. ✅ 寫入失敗 → 直接拋 Exception，讓 ScriptRunner 中止
-     * 4. ✅ 腳本嚴格保證「一行一定有結果」
+     * ⚠️ 若寫入失敗，直接丟 Exception
+     * 由 ScriptRunner 中止腳本
      */
-    public void send(String cmd) throws Exception {
+    private Future<?> lastWrite; // ★ 新增
+
+    public synchronized void send(String cmd) throws Exception {
+
         byte[] data = (cmd + "\r\n").getBytes(StandardCharsets.UTF_8);
-
-        // ① 腳本模式下，不允許「還在寫就跳過」
-        //    若真的發生，代表流程錯誤，應立即中止
-        if (toolkit.isWriting()) {
-            throw new IllegalStateException(
-                    "Write in progress, command skipped: " + cmd
-            );
-        }
-
-        // ② 準備 buffer（每次都重新 wrap，避免 position 汙染）
         ByteBuffer buffer = ByteBuffer.wrap(data);
 
-        // ③ 嘗試送出指令
-        //    若 executor 已 shutdown，這裡會直接丟例外
-        toolkit.write(buffer);
+        // ★ 關鍵 1：等上一筆 write 完成
+        if (lastWrite != null) {
+            try {
+                lastWrite.get(); // ← 真正的 back-pressure
+            } catch (ExecutionException e) {
+                throw new Exception("Previous write failed", e.getCause());
+            }
+        }
+
+        // ★ 關鍵 2：送出新的 write
+        lastWrite = toolkit.write(buffer);
+    }
+
+
+
+
+    /**
+     * Reader 呼叫此方法，將裝置回應交給 ScriptContext
+     */
+    public void onDeviceResponse(String resp) {
+        if (resp == null) {
+            return;
+        }
+        // 去除雜訊（CR/LF）
+        this.lastResponse = resp.trim();
     }
 
     /**
-     * 等待燒錄器回應
+     * 等待 ACK 或 verify 回應
      *
-     * ⚠️ 目前仍是 stub
-     * - 回 true 代表「假設成功」
-     * - 真正實作時，仍不得在此關閉 executor
+     * @return true  → 收到合法回應
+     *         false → timeout
      */
     public boolean waitResponse(long timeoutMs) {
-        return true;
+
+        long deadline = System.currentTimeMillis() + timeoutMs;
+
+        while (System.currentTimeMillis() < deadline) {
+
+            String resp = lastResponse;
+            if (resp == null) {
+                sleepQuietly(10);
+                continue;
+            }
+
+
+
+            // verify：收到 checksum 即成功（暫不比對）
+            //Optional<Integer> checksum =
+                    //ProtocolParser.extractChecksum(resp);
+
+            //if (checksum.isPresent()) {
+                //lastResponse = null;
+                //return true;
+            //}
+
+            // 其他雜訊，清掉避免卡住
+            lastResponse = null;
+        }
+
+        return false;
     }
+
+    /**
+     * 等待「任意資料」（給 get-data 使用）
+     *
+     * @return true  → 收到資料
+     *         false → timeout
+     */
+    // ===== 純文字資料（status / log / echo） =====
+    private volatile String lastData;
+
+    /**
+     * Reader 呼叫：收到純文字資料
+     */
+    public void onData(String data) {
+        if (data == null || data.isEmpty()) {
+            return;
+        }
+        this.lastData = data;
+    }
+
+    public void clearData() {
+        this.lastData = null;
+    }
+
+    /**
+     * 等待任意文字資料
+     *
+     * @return 收到的文字，或 null（timeout）
+     */
+    public String waitForData(long timeoutMs) {
+
+        long deadline = System.currentTimeMillis() + timeoutMs;
+
+        while (System.currentTimeMillis() < deadline) {
+
+            if (lastData != null) {
+                String d = lastData;
+                lastData = null; // ★ 消費
+                return d;
+            }
+
+            sleepQuietly(5);
+        }
+
+        return null;
+    }
+
+
+    /**
+     * 小工具：安全 sleep
+     */
+    private static void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * 等待 ACK（verify 第一步）
+     */
+    public boolean waitForAck(long timeoutMs) {
+
+        long deadline = System.currentTimeMillis() + timeoutMs;
+
+        while (System.currentTimeMillis() < deadline) {
+
+            if (lastAck != null) {
+                boolean result = lastAck;
+                lastAck = null;   // ★ 消費掉
+                return result;
+            }
+
+            sleepQuietly(5);
+        }
+
+        return false; // timeout 視為失敗
+    }
+
+    /**
+     * 等待 checksum（verify 第二步）
+     *
+     * @return checksum 或 null（timeout）
+     */
+    public Integer waitForChecksum(long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+
+        while (System.currentTimeMillis() < deadline) {
+            if (lastChecksum != null) {
+                int cs = lastChecksum;
+                lastChecksum = null;
+                return cs;
+            }
+            sleepQuietly(5);
+        }
+        return null;
+    }
+
+
+
 }
+
