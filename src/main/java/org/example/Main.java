@@ -23,10 +23,7 @@ public class Main {
         while (true){
 
             reader.polling();
-            if(properties.getPort() != null){
-                sender.pollWrite(portManager.getConfigMap().get(properties.getPort()));
-            }
-
+            sender.pollWrite();
             Thread.sleep(1);
         }
     }

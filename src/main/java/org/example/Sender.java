@@ -24,7 +24,14 @@ public class Sender {
         }
     }
 
-    public void pollWrite(PortConfig config) {
+    public void pollWrite() {
+
+        if(portManager.getConfigMap().get(properties.getPort()) == null){
+            return;
+        }
+        PortConfig config = portManager.getConfigMap().get(properties.getPort());
+
+
         // ① 有 write 還在跑 → 不動
         if (config.getFutureWrite() != null &&
                 !config.getFutureWrite().isDone()) {
